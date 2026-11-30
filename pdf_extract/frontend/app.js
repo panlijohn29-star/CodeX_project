@@ -907,7 +907,31 @@ async function viewDocs() {
     toast(pick(`已提交 ${ids.length - failed} 份重新识别`, `Re-detect started for ${ids.length - failed} document(s)`) + (failed ? ` (${failed} failed)` : ""), !!failed);
     viewDocs();
   }) }, L(redetectLabel));
-  selChanged = () => { applyLang(exportBtn); applyLang(redetectBtn); redetectBtn.disabled = !docsState.selected.size; };
+  const forceTplSel = el("select", { title: T("选择模板，对选中的文档强制使用该模板抽取", "Pick a template to force on the selected documents"),
+    onchange: (e) => { docsState.forceTpl = e.target.value; selChanged(); } },
+    opt("", T("指定模板…", "Template…"), docsState.forceTpl || ""), templates.map((t) => opt(t.id, t.name, docsState.forceTpl || "")));
+  const forceLabel = () => docsState.selected.size
+    ? pick(`用所选模板抽取（${docsState.selected.size}）`, `Extract with template (${docsState.selected.size})`)
+    : pick("用所选模板抽取", "Extract with template");
+  const forceBtn = el("button", { disabled: true, onclick: () => guarded(forceBtn, async () => {
+    const tid = Number(docsState.forceTpl);
+    const t = templates.find((x) => x.id === tid);
+    const ids = filtered.filter((d) => docsState.selected.has(d.id) && !isBusy(d.status)).map((d) => d.id);
+    if (!t || !ids.length) return;
+    if (!confirm(pick(`用模板“${t.name}”重新抽取 ${ids.length} 份文档？会覆盖现有抽取结果，并把这些文档锁定到该模板。`,
+      `Extract ${ids.length} document(s) with template "${t.name}"? Existing results will be overwritten and the documents locked to this template.`))) return;
+    const results = await Promise.allSettled(ids.map((i) => api("POST", `/api/documents/${i}/process`, { template_id: tid })));
+    const failed = results.filter((r) => r.status === "rejected").length;
+    docsState.selected.clear();
+    toast(pick(`已提交 ${ids.length - failed} 份抽取`, `Extraction started for ${ids.length - failed} document(s)`) + (failed ? ` (${failed} failed)` : ""), !!failed);
+    viewDocs();
+  }) }, L(forceLabel));
+  selChanged = () => {
+    applyLang(exportBtn); applyLang(redetectBtn); applyLang(forceBtn);
+    redetectBtn.disabled = !docsState.selected.size;
+    forceBtn.disabled = !docsState.selected.size || !docsState.forceTpl;
+  };
+  selChanged();
 
   async function doExport() {
     let ids = [...docsState.selected];
@@ -987,7 +1011,7 @@ async function viewDocs() {
         formatSel,
         el("select", { onchange: (e) => (docsState.fileType = e.target.value) },
           opt("xlsx", "Excel", docsState.fileType), opt("csv", "CSV", docsState.fileType)),
-        redetectBtn, exportBtn),
+        redetectBtn, forceTplSel, forceBtn, exportBtn),
       docs.length ? usageBar : null,
       docs.length
         ? el("div", { class: "table-wrap" }, el("table", {},
