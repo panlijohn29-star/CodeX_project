@@ -50,24 +50,43 @@
     return origin ? (store.areas || []).filter((area) => area.zoneSetId === origin.zoneSetId) : (store.areas || []);
   }
 
-  const todayChicago = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const chicagoDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' });
+  const todayChicago = () => chicagoDate.format(new Date());
   const usDate = (iso) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(0, 4)}`;
+  const recordCache = new WeakMap();
 
   // The price valid today (America/Chicago); each pickup and area can have several validity periods.
-  function rateFor(store, origin, area) {
-    if (!origin) return {};
+  function rateIndex(store, origin) {
     const today = todayChicago();
-    return (store.rates || []).find((rate) => rate.originId === origin.id && rate.areaId === area.id
-      && (!rate.effectiveFrom || rate.effectiveFrom <= today) && (!rate.effectiveTo || rate.effectiveTo >= today)) || {};
+    const index = new Map();
+    if (!origin) return index;
+    (store.rates || []).forEach((rate) => {
+      if (rate.originId !== origin.id || index.has(rate.areaId)) return;
+      if ((!rate.effectiveFrom || rate.effectiveFrom <= today) && (!rate.effectiveTo || rate.effectiveTo >= today)) index.set(rate.areaId, rate);
+    });
+    return index;
   }
 
+  // Records are built once per store/pickup; group filtering reuses them so each record keeps a stable identity (and marker).
   function mapRecords(store, origin, group) {
-    return areasFor(store, origin).flatMap((area, index) => (area.locations || []).map((location) => ({
-      area,
-      color: COLORS[index % COLORS.length],
-      location,
-      rate: rateFor(store, origin, area),
-    }))).filter((record) => !group || (record.area.group || 'Ungrouped') === group);
+    let perStore = recordCache.get(store);
+    if (!perStore) { perStore = new Map(); recordCache.set(store, perStore); }
+    const key = origin ? origin.id : '';
+    let all = perStore.get(key);
+    if (!all) {
+      const rates = rateIndex(store, origin);
+      all = areasFor(store, origin).flatMap((area, index) => {
+        const rate = rates.get(area.id) || {};
+        const color = COLORS[index % COLORS.length];
+        return (area.locations || []).map((location) => ({
+          area, color, location, rate,
+          key: `${location.state}|${location.zip}`,
+          hasPoint: Number.isFinite(Number(location.lat)) && Number.isFinite(Number(location.lng)),
+        }));
+      });
+      perStore.set(key, all);
+    }
+    return group ? all.filter((record) => (record.area.group || 'Ungrouped') === group) : all;
   }
 
   function details(record) {
@@ -97,6 +116,7 @@
       </div>`;
     document.body.appendChild(dialog);
     dialog.querySelector('.zip-map-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove());
     return dialog;
   }
 
@@ -112,18 +132,23 @@
     const queue = [...unresolved.entries()];
     let next = 0;
     let completed = 0;
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(16, queue.length) }, async () => {
       while (next < queue.length) {
         const [key, location] = queue[next++];
-        try {
-          const result = await geocoder.geocode({ address: `${location.zip}, ${location.state}, USA`, componentRestrictions: { country: 'US' } });
-          const postal = result.results?.find((candidate) => candidate.types?.includes('postal_code'));
-          if (postal?.place_id) cache[key] = postal.place_id;
-        } catch (_) {
-          // A boundary lookup failure is intentionally non-fatal; points still show.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const result = await geocoder.geocode({ address: `${location.zip}, ${location.state}, USA`, componentRestrictions: { country: 'US' } });
+            const postal = result.results?.find((candidate) => candidate.types?.includes('postal_code'));
+            if (postal?.place_id) cache[key] = postal.place_id;
+            break;
+          } catch (error) {
+            // A boundary lookup failure is intentionally non-fatal; points still show.
+            if (!/OVER_QUERY_LIMIT/.test(String(error?.code || error?.message || ''))) break;
+            await new Promise((resolve) => window.setTimeout(resolve, 400 * (attempt + 1)));
+          }
         }
         completed += 1;
-        setStatus(`Resolving ZIP boundaries: ${completed} of ${unresolved.size}.`);
+        if (completed % 5 === 0 || completed === unresolved.size) setStatus(`Resolving ZIP boundaries: ${completed} of ${unresolved.size}.`);
       }
     }));
     const changed = Object.keys(cache).some((key) => cache[key] !== (storePayload.store.postalCodePlaceIdCache || {})[key]);
@@ -189,18 +214,33 @@
           pickupMarkers.push(marker);
         });
       }
+      const markerByRecord = new Map();
+      const iconByColor = new Map();
+      const iconFor = (color) => {
+        if (!iconByColor.has(color)) iconByColor.set(color, { path: maps.SymbolPath.CIRCLE, fillColor: color, fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 2, scale: 7 });
+        return iconByColor.get(color);
+      };
+      // Markers are created lazily once per record and only attached/detached afterwards.
       function renderMarkers(records) {
-        markers.splice(0).forEach((marker) => marker.setMap(null));
-        if (!pointsToggle.checked) return;
-        records.filter((record) => Number.isFinite(Number(record.location.lat)) && Number.isFinite(Number(record.location.lng))).forEach((record) => {
-          const marker = new maps.Marker({ map, position: { lat: Number(record.location.lat), lng: Number(record.location.lng) }, title: `${record.location.zip} · ${areaLabel(record.area)}`, icon: { path: maps.SymbolPath.CIRCLE, fillColor: record.color, fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 2, scale: 7 } });
-          marker.addListener('click', () => { infoWindow.setContent(details(record)); infoWindow.open({ map, anchor: marker }); });
+        const wanted = pointsToggle.checked ? new Set(records) : new Set();
+        markers.forEach((marker) => { if (!wanted.has(marker.record)) marker.setMap(null); });
+        markers.length = 0;
+        wanted.forEach((record) => {
+          if (!record.hasPoint) return;
+          let marker = markerByRecord.get(record);
+          if (!marker) {
+            marker = new maps.Marker({ position: { lat: Number(record.location.lat), lng: Number(record.location.lng) }, title: `${record.location.zip} · ${areaLabel(record.area)}`, icon: iconFor(record.color), optimized: true });
+            marker.record = record;
+            marker.addListener('click', () => { infoWindow.setContent(details(record)); infoWindow.open({ map, anchor: marker }); });
+            markerByRecord.set(record, marker);
+          }
+          if (marker.getMap() !== map) marker.setMap(map);
           markers.push(marker);
         });
       }
       function fitPoints(records) {
         const bounds = new maps.LatLngBounds();
-        records.filter((record) => Number.isFinite(Number(record.location.lat)) && Number.isFinite(Number(record.location.lng))).forEach((record) => bounds.extend({ lat: Number(record.location.lat), lng: Number(record.location.lng) }));
+        records.forEach((record) => { if (record.hasPoint) bounds.extend({ lat: Number(record.location.lat), lng: Number(record.location.lng) }); });
         if (currentOrigin && hasCoordinates(currentOrigin)) bounds.extend({ lat: Number(currentOrigin.lat), lng: Number(currentOrigin.lng) });
         if (!bounds.isEmpty()) map.fitBounds(bounds, 42);
       }
@@ -208,7 +248,7 @@
         if (!boundaryLayer || !boundariesReady) return;
         const byPlaceId = new Map();
         records.forEach((record) => {
-          const id = postalIds[`${record.location.state}|${record.location.zip}`];
+          const id = postalIds[record.key];
           if (id && !byPlaceId.has(id)) byPlaceId.set(id, record);
         });
         boundaryLayer.style = boundariesToggle.checked ? (options) => {
@@ -217,14 +257,14 @@
         } : null;
         if (boundariesToggle.checked && !byPlaceId.size) setStatus('No matching ZIP boundaries were found. ZIP points remain available.');
       }
-      function refresh({ refit = false } = {}) {
+      function refresh({ refit = false, pickups = true } = {}) {
         const records = visibleRecords();
         renderLegend(records);
         renderMarkers(records);
-        renderPickupMarkers();
+        if (pickups) renderPickupMarkers();
         applyBoundaryStyle(records);
         if (refit) fitPoints(records);
-        const withoutCoordinates = records.filter((record) => !Number.isFinite(Number(record.location.lat)) || !Number.isFinite(Number(record.location.lng))).length;
+        const withoutCoordinates = records.reduce((count, record) => count + (record.hasPoint ? 0 : 1), 0);
         if (!boundaryWarning && !withoutCoordinates) setStatus(`${records.length} saved ZIP${records.length === 1 ? '' : 's'} shown.`);
         if (withoutCoordinates) setStatus(`${records.length - withoutCoordinates} ZIP points shown; ${withoutCoordinates} ZIP${withoutCoordinates === 1 ? '' : 's'} need coordinates.`);
       }
@@ -235,11 +275,11 @@
         refresh({ refit: true });
         if (boundariesReady) {
           postalIds = await resolvePostalPlaceIds(maps, storePayload, mapRecords(storePayload.store, currentOrigin, ''), setStatus);
-          refresh();
+          refresh({ pickups: false });
         }
       });
-      groupSelect.addEventListener('change', () => refresh({ refit: true }));
-      pointsToggle.addEventListener('change', () => refresh());
+      groupSelect.addEventListener('change', () => refresh({ refit: true, pickups: false }));
+      pointsToggle.addEventListener('change', () => refresh({ pickups: false }));
       boundariesToggle.addEventListener('change', () => applyBoundaryStyle(visibleRecords()));
       refresh({ refit: true });
       loading.remove();
@@ -267,11 +307,11 @@
           }
           boundariesReady = true;
           boundaryLayer.addListener('click', (event) => {
-            const record = visibleRecords().find((item) => postalIds[`${item.location.state}|${item.location.zip}`] === event.features?.[0]?.placeId);
+            const record = visibleRecords().find((item) => postalIds[item.key] === event.features?.[0]?.placeId);
             if (record) { infoWindow.setContent(details(record)); infoWindow.setPosition(event.latLng); infoWindow.open(map); }
           });
           postalIds = await resolvePostalPlaceIds(maps, storePayload, mapRecords(storePayload.store, currentOrigin, ''), setStatus);
-          refresh();
+          refresh({ pickups: false });
         }, 750);
       });
     } catch (error) {
