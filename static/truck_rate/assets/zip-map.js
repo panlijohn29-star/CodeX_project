@@ -25,7 +25,7 @@
           reject(new Error('Google Maps loaded without its map renderer. Check the Maps JavaScript API configuration.'));
         }
       };
-      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&v=weekly&loading=async&callback=${callbackName}`;
+      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&v=weekly&language=en&region=US&loading=async&callback=${callbackName}`;
       script.async = true;
       script.onerror = () => {
         delete window[callbackName];
@@ -177,6 +177,7 @@
 
     try {
       const [maps, storePayload] = await Promise.all([loadMaps(), loadStore()]);
+      const { AdvancedMarkerElement } = await maps.importLibrary('marker');
       const origins = storePayload.store.origins || [];
       let currentOrigin = origins.find((origin) => origin.id === localStorage.getItem('truck-rate-manager:origin')) || origins[0] || null;
       pickupSelect.innerHTML = origins.map((origin) => `<option value="${escapeHtml(origin.id)}">${escapeHtml(origin.name)}</option>`).join('');
@@ -188,7 +189,8 @@
       }
       fillGroups();
       const mapOptions = { mapTypeControl: false, streetViewControl: false, fullscreenControl: true };
-      if (window.__TRUCK_RATE_GOOGLE_MAP_ID) mapOptions.mapId = window.__TRUCK_RATE_GOOGLE_MAP_ID;
+      // Advanced markers only work on a map that has a map ID; Google's demo ID keeps the map usable when none is configured.
+      mapOptions.mapId = window.__TRUCK_RATE_GOOGLE_MAP_ID || 'DEMO_MAP_ID';
       const map = new maps.Map(canvas, mapOptions);
       const infoWindow = new maps.InfoWindow();
       const markers = [];
@@ -206,57 +208,150 @@
           + (origins.some(hasCoordinates) ? '<div class="zip-map-legend-item"><span class="zip-map-swatch" style="background:#10213f"></span><span>Pickup (selected)</span></div><div class="zip-map-legend-item"><span class="zip-map-swatch" style="background:#8da0b6"></span><span>Other pickups</span></div>' : '');
       }
       function renderPickupMarkers() {
-        pickupMarkers.splice(0).forEach((marker) => marker.setMap(null));
+        pickupMarkers.splice(0).forEach((marker) => { marker.map = null; });
         origins.filter(hasCoordinates).forEach((origin) => {
           const selectedPickup = origin.id === currentOrigin?.id;
-          const marker = new maps.Marker({ map, position: { lat: Number(origin.lat), lng: Number(origin.lng) }, title: `Pickup · ${origin.name}`, zIndex: selectedPickup ? 1000 : 900, label: { text: 'P', color: '#ffffff', fontWeight: '700' }, icon: { path: maps.SymbolPath.CIRCLE, fillColor: selectedPickup ? '#10213f' : '#8da0b6', fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 2, scale: selectedPickup ? 12 : 9 } });
-          marker.addListener('click', () => { infoWindow.setContent(pickupDetails(origin)); infoWindow.open({ map, anchor: marker }); });
+          const size = selectedPickup ? 24 : 18;
+          const pin = document.createElement('div');
+          pin.textContent = 'P';
+          pin.style.cssText = `width:${size}px;height:${size}px;border-radius:50%;box-sizing:border-box;border:2px solid #fff;background:${selectedPickup ? '#10213f' : '#8da0b6'};color:#fff;font:700 ${selectedPickup ? 13 : 11}px/${size - 4}px sans-serif;text-align:center;transform:translate(0,50%);`;
+          const marker = new AdvancedMarkerElement({ map, position: { lat: Number(origin.lat), lng: Number(origin.lng) }, title: `Pickup \u2014 ${origin.name}`, zIndex: selectedPickup ? 1000 : 900, content: pin, gmpClickable: true });
+          marker.addListener('gmp-click', () => { infoWindow.setContent(pickupDetails(origin)); infoWindow.open({ map, anchor: marker }); });
           pickupMarkers.push(marker);
         });
       }
       const markerByRecord = new Map();
-      const iconByColor = new Map();
-      const iconFor = (color) => {
-        if (!iconByColor.has(color)) iconByColor.set(color, { path: maps.SymbolPath.CIRCLE, fillColor: color, fillOpacity: 1, strokeColor: '#ffffff', strokeWeight: 2, scale: 7 });
-        return iconByColor.get(color);
+      // Dots shrink as the map zooms out so dense metro areas stay readable instead of merging into one blob.
+      const dotSize = () => { const z = map.getZoom() || 4; return z <= 5 ? { scale: 2.5, stroke: 0 } : z <= 7 ? { scale: 3.5, stroke: .5 } : z <= 9 ? { scale: 5, stroke: 1 } : { scale: 7, stroke: 2 }; };
+      const styleDot = (dot, color) => {
+        const { scale, stroke } = dotSize();
+        dot.style.cssText = `width:${scale * 2}px;height:${scale * 2}px;border-radius:50%;box-sizing:border-box;background:${color};opacity:.9;border:${stroke}px solid #fff;transform:translate(0,50%);`;
       };
-      // Markers are created lazily once per record and only attached/detached afterwards.
+      // Thousands of ZIPs would be thousands of page elements, so only what is on screen is drawn: nearby points
+      // are merged into numbered clusters (40px grid, recomputed when the map stops moving) and split as you zoom in.
+      const CLUSTER_CELL = 44;
+      const CLUSTER_MAX_ZOOM = 13;
+      const clusterMarkers = [];
+      let currentRecords = [];
+      const worldPixel = (lat, lng, zoom) => {
+        const size = 256 * 2 ** zoom;
+        const sin = Math.min(Math.max(Math.sin(lat * Math.PI / 180), -.9999), .9999);
+        return { x: (lng + 180) / 360 * size, y: (.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * size };
+      };
+      function clusterMarkerFor(group, zoom) {
+        const count = group.length;
+        const size = Math.round(24 + Math.min(Math.log10(count) * 14, 28));
+        const tally = new Map();
+        group.forEach((record) => tally.set(record.color, (tally.get(record.color) || 0) + 1));
+        const color = [...tally.entries()].sort((x, y) => y[1] - x[1])[0][0];
+        const badge = document.createElement('div');
+        badge.textContent = count > 999 ? `${(count / 1000).toFixed(1)}k` : String(count);
+        badge.style.cssText = `width:${size}px;height:${size}px;border-radius:50%;box-sizing:border-box;background:${color};color:#fff;border:3px solid rgba(255,255,255,.85);box-shadow:0 0 0 2px ${color}66;font:700 12px/${size - 6}px sans-serif;text-align:center;transform:translate(0,50%);cursor:pointer;`;
+        const lat = group.reduce((sum, record) => sum + Number(record.location.lat), 0) / count;
+        const lng = group.reduce((sum, record) => sum + Number(record.location.lng), 0) / count;
+        const marker = new AdvancedMarkerElement({ map, position: { lat, lng }, title: `${count} ZIPs`, content: badge, zIndex: 10, gmpClickable: true });
+        marker.addListener('gmp-click', () => {
+          const bounds = new maps.LatLngBounds();
+          group.forEach((record) => bounds.extend({ lat: Number(record.location.lat), lng: Number(record.location.lng) }));
+          map.fitBounds(bounds, 80);
+          if ((map.getZoom() || zoom) <= zoom) map.setZoom(zoom + 2);
+        });
+        return marker;
+      }
+      // ZIP dots are created lazily once per record and only attached/detached afterwards.
+      let lastViewKey = '';
       function renderMarkers(records) {
-        const wanted = pointsToggle.checked ? new Set(records) : new Set();
-        markers.forEach((marker) => { if (!wanted.has(marker.record)) marker.setMap(null); });
+        const view = map.getBounds();
+        const viewKey = view ? `${records.length}|${pointsToggle.checked}|${Math.round(map.getZoom() || 0)}|${view.toUrlValue(4)}` : '';
+        if (viewKey && viewKey === lastViewKey && records === currentRecords) return;
+        lastViewKey = viewKey;
+        currentRecords = records;
+        clusterMarkers.splice(0).forEach((marker) => { marker.map = null; });
+        const wanted = new Set();
+        const bounds = map.getBounds();
+        if (pointsToggle.checked && bounds) {
+          const zoom = Math.round(map.getZoom() || 4);
+          const ne = bounds.getNorthEast(), sw = bounds.getSouthWest();
+          const padLat = (ne.lat() - sw.lat()) * .25, padLng = (ne.lng() - sw.lng()) * .25;
+          const south = sw.lat() - padLat, north = ne.lat() + padLat, west = sw.lng() - padLng, east = ne.lng() + padLng;
+          const wraps = east - west >= 360 || sw.lng() > ne.lng();
+          const cells = new Map();
+          records.forEach((record) => {
+            if (!record.hasPoint) return;
+            const lat = Number(record.location.lat), lng = Number(record.location.lng);
+            if (lat < south || lat > north || (!wraps && (lng < west || lng > east))) return;
+            const { x, y } = worldPixel(lat, lng, zoom);
+            const key = `${Math.floor(x / CLUSTER_CELL)}:${Math.floor(y / CLUSTER_CELL)}`;
+            (cells.get(key) || cells.set(key, []).get(key)).push(record);
+          });
+          cells.forEach((group) => {
+            if (group.length === 1 || zoom >= CLUSTER_MAX_ZOOM) group.forEach((record) => wanted.add(record));
+            else clusterMarkers.push(clusterMarkerFor(group, zoom));
+          });
+        }
+        markers.forEach((marker) => { if (!wanted.has(marker.record)) marker.map = null; });
         markers.length = 0;
         wanted.forEach((record) => {
-          if (!record.hasPoint) return;
           let marker = markerByRecord.get(record);
           if (!marker) {
-            marker = new maps.Marker({ position: { lat: Number(record.location.lat), lng: Number(record.location.lng) }, title: `${record.location.zip} · ${areaLabel(record.area)}`, icon: iconFor(record.color), optimized: true });
+            const dot = document.createElement('div');
+            marker = new AdvancedMarkerElement({ position: { lat: Number(record.location.lat), lng: Number(record.location.lng) }, title: `${record.location.zip} \u2014 ${areaLabel(record.area)}`, content: dot, gmpClickable: true });
             marker.record = record;
-            marker.addListener('click', () => { infoWindow.setContent(details(record)); infoWindow.open({ map, anchor: marker }); });
+            marker.addListener('gmp-click', () => { infoWindow.setContent(details(record)); infoWindow.open({ map, anchor: marker }); });
             markerByRecord.set(record, marker);
           }
-          if (marker.getMap() !== map) marker.setMap(map);
+          styleDot(marker.content, record.color);
+          if (marker.map !== map) marker.map = map;
           markers.push(marker);
         });
       }
+      map.addListener('idle', () => renderMarkers(currentRecords));
       function fitPoints(records) {
         const bounds = new maps.LatLngBounds();
         records.forEach((record) => { if (record.hasPoint) bounds.extend({ lat: Number(record.location.lat), lng: Number(record.location.lng) }); });
         if (currentOrigin && hasCoordinates(currentOrigin)) bounds.extend({ lat: Number(currentOrigin.lat), lng: Number(currentOrigin.lng) });
         if (!bounds.isEmpty()) map.fitBounds(bounds, 42);
       }
+      // Styling thousands of ZIP polygons is the heaviest thing on this map, so boundaries only draw when zoomed in.
+      const BOUNDARY_MIN_ZOOM = 8;
+      let boundaryStyled = false;
       function applyBoundaryStyle(records) {
         if (!boundaryLayer || !boundariesReady) return;
+        const show = boundariesToggle.checked && (map.getZoom() || 0) >= BOUNDARY_MIN_ZOOM;
+        if (!show) {
+          if (boundaryStyled) { boundaryLayer.style = null; boundaryStyled = false; }
+          return;
+        }
         const byPlaceId = new Map();
         records.forEach((record) => {
           const id = postalIds[record.key];
           if (id && !byPlaceId.has(id)) byPlaceId.set(id, record);
         });
-        boundaryLayer.style = boundariesToggle.checked ? (options) => {
+        boundaryLayer.style = (options) => {
           const record = byPlaceId.get(options.feature.placeId);
           return record ? { fillColor: record.color, fillOpacity: .32, strokeColor: record.color, strokeOpacity: .9, strokeWeight: 2 } : null;
-        } : null;
-        if (boundariesToggle.checked && !byPlaceId.size) setStatus('No matching ZIP boundaries were found. ZIP points remain available.');
+        };
+        boundaryStyled = true;
       }
+      // Place IDs are looked up only for the ZIPs on screen (and cached), never for the whole data set at once.
+      let resolvingIds = false;
+      async function resolveVisiblePlaceIds() {
+        if (!boundariesReady || resolvingIds || !boundariesToggle.checked || (map.getZoom() || 0) < BOUNDARY_MIN_ZOOM) return;
+        const bounds = map.getBounds();
+        if (!bounds) return;
+        const missing = visibleRecords().filter((record) => record.hasPoint && !postalIds[record.key]
+          && bounds.contains({ lat: Number(record.location.lat), lng: Number(record.location.lng) }) && !failedIds.has(record.key)).slice(0, 300);
+        if (!missing.length) return;
+        resolvingIds = true;
+        try {
+          postalIds = await resolvePostalPlaceIds(maps, storePayload, missing, setStatus);
+          missing.forEach((record) => { if (!postalIds[record.key]) failedIds.add(record.key); });
+          applyBoundaryStyle(visibleRecords());
+        } finally {
+          resolvingIds = false;
+        }
+      }
+      const failedIds = new Set();
       function refresh({ refit = false, pickups = true } = {}) {
         const records = visibleRecords();
         renderLegend(records);
@@ -265,7 +360,7 @@
         applyBoundaryStyle(records);
         if (refit) fitPoints(records);
         const withoutCoordinates = records.reduce((count, record) => count + (record.hasPoint ? 0 : 1), 0);
-        if (!boundaryWarning && !withoutCoordinates) setStatus(`${records.length} saved ZIP${records.length === 1 ? '' : 's'} shown.`);
+        if (!boundaryWarning && !withoutCoordinates) setStatus(`${records.length} saved ZIP${records.length === 1 ? '' : 's'}. Zoom in to see ZIP boundaries.`);
         if (withoutCoordinates) setStatus(`${records.length - withoutCoordinates} ZIP points shown; ${withoutCoordinates} ZIP${withoutCoordinates === 1 ? '' : 's'} need coordinates.`);
       }
 
@@ -273,14 +368,12 @@
         currentOrigin = origins.find((origin) => origin.id === pickupSelect.value) || currentOrigin;
         fillGroups();
         refresh({ refit: true });
-        if (boundariesReady) {
-          postalIds = await resolvePostalPlaceIds(maps, storePayload, mapRecords(storePayload.store, currentOrigin, ''), setStatus);
-          refresh({ pickups: false });
-        }
+        if (boundariesReady) resolveVisiblePlaceIds();
       });
       groupSelect.addEventListener('change', () => refresh({ refit: true, pickups: false }));
       pointsToggle.addEventListener('change', () => refresh({ pickups: false }));
-      boundariesToggle.addEventListener('change', () => applyBoundaryStyle(visibleRecords()));
+      boundariesToggle.addEventListener('change', () => { applyBoundaryStyle(visibleRecords()); resolveVisiblePlaceIds(); });
+      map.addListener('idle', () => { applyBoundaryStyle(visibleRecords()); resolveVisiblePlaceIds(); });
       refresh({ refit: true });
       loading.remove();
 
@@ -310,8 +403,9 @@
             const record = visibleRecords().find((item) => postalIds[item.key] === event.features?.[0]?.placeId);
             if (record) { infoWindow.setContent(details(record)); infoWindow.setPosition(event.latLng); infoWindow.open(map); }
           });
-          postalIds = await resolvePostalPlaceIds(maps, storePayload, mapRecords(storePayload.store, currentOrigin, ''), setStatus);
-          refresh({ pickups: false });
+          postalIds = { ...(storePayload.store.postalCodePlaceIdCache || {}) };
+          applyBoundaryStyle(visibleRecords());
+          resolveVisiblePlaceIds();
         }, 750);
       });
     } catch (error) {

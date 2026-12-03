@@ -302,6 +302,8 @@
     }
 
     function renderAccounts() {
+      // The Account Management section is only rendered for administrators.
+      if (!accountList) return;
       accountList.innerHTML = authUsers.map((user) => {
         const enabledLabel = user.enabled ? "Enabled" : "Disabled";
         const toggleAction = user.enabled ? "Disable" : "Enable";
