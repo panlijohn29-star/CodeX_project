@@ -9,6 +9,7 @@ from contextvars import ContextVar
 
 import anthropic
 import openai
+import pymupdf
 
 from . import config, db, i18n
 from .i18n import bi
@@ -79,6 +80,18 @@ Part = tuple
 _NO_FORCED_TOOL: set[str] = set()
 
 
+def is_custom(provider: str) -> bool:
+    return provider == "custom" or provider.startswith("custom-")
+
+
+def custom_endpoint(provider: str) -> dict:
+    for ep in db.get_settings()["custom_models"]:
+        if ep["id"] == provider:
+            return ep
+    raise LLMError(bi("所选的自定义模型已从设置中删除，请重新选择模型",
+                      "The selected custom model was removed from Settings; choose another model"))
+
+
 def resolve(provider: str | None, model: str | None, fast: bool = False) -> tuple[str, str]:
     s = db.get_settings()
     if not provider or provider == "default":
@@ -89,7 +102,7 @@ def resolve(provider: str | None, model: str | None, fast: bool = False) -> tupl
         elif provider == "deepseek":
             model = s["deepseek_model"]
         else:
-            model = s["custom_model"]
+            model = custom_endpoint(provider)["model"]
     return provider, model
 
 
@@ -102,8 +115,8 @@ def supports_vision(provider: str, model: str | None = None) -> bool:
         return True
     if provider == "deepseek":
         return (model or db.get_settings()["deepseek_model"]) in DEEPSEEK_VISION_MODELS
-    if provider == "custom":
-        return bool(db.get_settings().get("custom_vision"))
+    if is_custom(provider):
+        return any(ep["id"] == provider and ep.get("vision") for ep in db.get_settings()["custom_models"])
     return False
 
 
@@ -225,19 +238,62 @@ def _call_claude(model, system, parts, schema, max_tokens, purpose="") -> dict:
     raise LLMError(bi("Claude 没有返回结构化结果", "Claude returned no structured result"))
 
 
-def _call_openai_compat(provider, model, system, parts, schema, max_tokens, purpose="") -> dict:
-    s = db.get_settings()
+def test_endpoint(ep: dict) -> dict:
+    """Send one small request to a custom endpoint: {"ok", "ms", "message"}. With vision on, it must read an image."""
+    schema = {"type": "object", "properties": {"number": {"type": "string"}}, "required": ["number"]}
+
+    def ask(parts) -> dict:
+        return _call_openai_compat("custom", ep["model"], "You are a connection test.", parts, schema, 100,
+                                   "test_model", endpoint=ep)
+
+    t0 = time.perf_counter()
+
+    def done(ok, zh, en):
+        return {"ok": ok, "ms": int((time.perf_counter() - t0) * 1000), "message": bi(zh, en)}
+
+    try:
+        if ep.get("vision"):
+            with pymupdf.open() as pdf:
+                page = pdf.new_page(width=300, height=120)
+                page.insert_text((70, 80), "7392", fontsize=60)
+                image = page.get_pixmap(dpi=100).tobytes("jpeg")
+            try:
+                res = ask([("text", "Read the number shown in the image."), ("image", image)])
+            except LLMError as e:
+                if isinstance(e.__cause__, openai.APIConnectionError):
+                    raise
+                ask([("text", 'Set "number" to 7392.')])
+                return done(False, f"文字请求正常，但图片请求失败（请取消“支持图片”或换视觉模型）：{e.msg['zh']}",
+                            f"Text works, but the image request failed (untick images or use a vision model): {e.msg['en']}")
+            if "7392" not in str(res):
+                return done(False, "接口能连通，但没有读对图片内容，该模型可能不支持图片",
+                            "Connected, but the image was not read correctly; the model may not support images")
+            return done(True, "模型可用，图片识别正常", "The model works and reads images")
+        ask([("text", 'Set "number" to 7392.')])
+        return done(True, "模型可用", "The model works")
+    except LLMError as e:
+        msg = e.msg if isinstance(e.msg, dict) else bi(e.msg, e.msg)
+        return done(False, msg["zh"], msg["en"])
+    except Exception as e:  # noqa: BLE001 - e.g. a URL that answers with something other than the OpenAI format
+        log.warning("testing %s failed: %s", ep.get("base_url"), e)
+        return done(False, f"返回内容不是 OpenAI 兼容格式，请检查 Base URL：{e}",
+                    f"The reply is not in the OpenAI format; check the Base URL: {e}")
+
+
+def _call_openai_compat(provider, model, system, parts, schema, max_tokens, purpose="", endpoint=None) -> dict:
+    """endpoint: unsaved custom settings being tested; otherwise they are looked up by provider."""
     if provider == "deepseek":
         if not config.DEEPSEEK_API_KEY:
             raise LLMError(bi("未配置 DEEPSEEK_API_KEY（.env）", "DEEPSEEK_API_KEY is not set (.env)"))
         client = openai.OpenAI(api_key=config.DEEPSEEK_API_KEY, base_url=config.DEEPSEEK_BASE_URL,
                                max_retries=3, timeout=600)
     else:
-        client = openai.OpenAI(api_key=s["custom_api_key"] or "none", base_url=s["custom_base_url"],
-                               max_retries=2, timeout=900)
+        ep = endpoint or custom_endpoint(provider)
+        client = openai.OpenAI(api_key=ep.get("api_key") or "none", base_url=ep["base_url"],
+                               max_retries=0 if endpoint else 2, timeout=180 if endpoint else 900)
 
     has_images = any(p[0] == "image" for p in parts)
-    if has_images and not supports_vision(provider, model):
+    if has_images and not (endpoint.get("vision") if endpoint else supports_vision(provider, model)):
         raise LLMError(bi(f"{provider}/{model} 不支持图片输入，扫描件请改用 Claude 或 DeepSeek Flash",
                           f"{provider}/{model} does not accept images; use Claude or DeepSeek Flash for scanned documents"))
 
@@ -285,7 +341,7 @@ def _call_openai_compat(provider, model, system, parts, schema, max_tokens, purp
         if hit is None:
             hit = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0)
         hit = hit or 0
-        _record_usage(provider, model, purpose, max((u.prompt_tokens or 0) - hit, 0), u.completion_tokens, hit,
+        _record_usage("custom" if is_custom(provider) else provider, model, purpose, max((u.prompt_tokens or 0) - hit, 0), u.completion_tokens, hit,
                       duration_ms=(time.perf_counter() - t0) * 1000)
     choice = resp.choices[0]
     if choice.finish_reason == "length":

@@ -130,6 +130,13 @@ function toast(msg, isErr = false) {
   setTimeout(() => t.remove(), isErr ? 7000 : 3000);
 }
 
+// Centered "saved" pop-up that fades away by itself; errors stay next to the form.
+function toastCenter(msg) {
+  const t = el("div", { class: "toast-center", role: "status" }, msg);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 1900);
+}
+
 async function guarded(btn, fn) {
   // Keep the label's own nodes (not a text copy) so a language switch while busy still updates them.
   const kids = [...btn.childNodes];
@@ -332,11 +339,12 @@ async function viewQuick() {
     const section = (title, list) => el("div", { style: "margin-top:12px" }, el("b", {}, title), fieldChips(list));
     const runBtn = el("button", { class: "primary", onclick: () => guarded(runBtn, run) }, T("▶ 解析", "▶ Extract"));
     const run = async () => {
-      if (!s.file) return toast(pick("请先选择文件（要重新解析历史记录，请重新选择该文件）", "Choose a file first (to re-run a past one, choose its file again)"), true);
+      if (!s.file && !s.run) return toast(pick("请先选择文件", "Choose a file first"), true);
       const h = s.withHeader ? s.header : [], i = s.withItems ? s.items : [];
       if (!h.length && !i.length) return toast(pick("请至少添加一个字段", "Add at least one field"), true);
       const fd = new FormData();
-      fd.append("file", s.file);
+      if (s.file) fd.append("file", s.file);
+      else fd.append("run_id", s.run.id);
       fd.append("header_fields", JSON.stringify(h));
       fd.append("item_fields", JSON.stringify(i));
       fd.append("instructions", s.instructions);
@@ -1333,7 +1341,7 @@ async function viewTemplates() {
         el("td", { class: "small" }, L(() => t.keywords.join(pick("，", ", ")) || pick("（通用模板：不自动匹配）", "(generic: never matched automatically)"))),
         el("td", { class: "small muted" }, t.page_rule || T("全部页", "All pages")),
         el("td", {}, `${t.header_fields.length} + ${t.item_fields.length}`),
-        el("td", { class: "small" }, t.provider === "default" ? T("默认", "Default") : t.provider, t.model ? ` / ${t.model}` : ""),
+        el("td", { class: "small" }, t.provider === "default" ? T("默认", "Default") : t.provider.startsWith("custom") ? T("自定义", "Custom") : t.provider, t.model ? ` / ${t.model}` : ""),
         el("td", {}, `${t.docs} / ${t.verified} / ${t.auto_approved}`,
           t.auto_approve_score ? [" ", el("span", { class: "badge auto", title: T("该模板的免检分数", "This template's auto-approve score") }, `≥${t.auto_approve_score}`)] : null),
         el("td", {}, el("a", { class: "btn", href: `#/template/${t.id}` }, T("编辑", "Edit")), " ",
@@ -1608,7 +1616,8 @@ async function viewTemplate(id, params) {
     };
     const manualModel = modelKey() === "manual" ? el("div", { class: "row", style: "flex-wrap:nowrap" },
       el("select", { onchange: (e) => { tpl.provider = e.target.value; tpl.model = ""; render(); } },
-        opt("claude", "Claude", tpl.provider), opt("deepseek", "DeepSeek", tpl.provider), opt("custom", T("自定义 / Ollama", "Custom / Ollama"), tpl.provider)),
+        opt("claude", "Claude", tpl.provider), opt("deepseek", "DeepSeek", tpl.provider),
+        presets.filter((p) => p.provider.startsWith("custom")).map((p) => opt(p.provider, L(() => loc(p.label)), tpl.provider))),
       manualInput()) : el("div");
     const testBtn = el("button", { onclick: () => guarded(testBtn, async () => {
       if (!docId) throw new Error(needSample());
@@ -1947,7 +1956,7 @@ async function viewSettings() {
       await api("PUT", "/api/settings", { model_catalog: s.model_catalog, enabled_models: s.enabled_models });
       for (const m of modelSelects) if (m.provider === provider) m.refresh();
       refreshCounts();
-      toast(pick("已保存可用模型", "Available models saved"));
+      toastCenter(pick("已保存可用模型", "Available models saved"));
       dlg.close();
     }) }, T("完成", "Done"));
     dlg.addEventListener("close", () => dlg.remove());
@@ -1973,9 +1982,77 @@ async function viewSettings() {
     update();
     return el("span", {}, el("button", { type: "button", onclick: () => openModels(provider, vendor) }, T("模型", "Models")), summary);
   };
+  const saveErr = el("span", { role: "alert", style: "color:#b42318;margin-left:12px" });
   const saveBtn = el("button", { class: "primary", onclick: () => guarded(saveBtn, async () => {
-    await api("PUT", "/api/settings", s); toast(pick("设置已保存", "Settings saved"));
+    saveErr.textContent = "";
+    try {
+      await api("PUT", "/api/settings", s);
+      toastCenter(pick("设置已保存", "Settings saved"));
+    } catch (e) { saveErr.textContent = e.message; }
   }) }, T("保存设置", "Save settings"));
+
+  const customName = (m) => m.name || m.model || pick("未命名", "unnamed");
+  const customOptions = (selected) => s.custom_models.map((m) => opt(m.id, L(() => pick("自定义：", "Custom: ") + customName(m)), selected));
+  const defaultSel = el("select", { onchange: (e) => (s.default_provider = e.target.value) });
+  const mappingSel = el("select", { onchange: (e) => (s.mapping_model = e.target.value) });
+  const refreshCustomSelects = () => {
+    mount(defaultSel, opt("claude", "Claude", s.default_provider), opt("deepseek", "DeepSeek", s.default_provider),
+      customOptions(s.default_provider));
+    mount(mappingSel, opt("default", T("跟随默认抽取模型", "Follow the default extraction model"), s.mapping_model),
+      presets.filter((p) => !p.provider.startsWith("custom")).map((p) => opt(p.key, L(() => loc(p.label)), s.mapping_model)),
+      customOptions(s.mapping_model));
+  };
+
+  const customBox = el("div");
+  const testResults = new Map();
+  function renderCustom() {
+    mount(customBox, s.custom_models.map((m) => {
+      const result = el("span", { class: "small", role: "status", style: "margin-left:10px" });
+      const showResult = () => {
+        const r = testResults.get(m.id);
+        result.style.color = r?.ok ? "#166534" : "#b42318";
+        mount(result, r ? L(() => `${r.ok ? "✓" : "✗"} ${loc(r.message)}${r.ms ? ` (${(r.ms / 1000).toFixed(1)}s)` : ""}`) : null);
+      };
+      // An edit makes the last test result stale.
+      const changed = () => { testResults.delete(m.id); showResult(); };
+      const field = (key, onDone) => el("input", { type: "text", value: m[key], oninput: (e) => { m[key] = e.target.value; changed(); }, onchange: onDone });
+      const testBtn = el("button", { type: "button", onclick: () => guarded(testBtn, async () => {
+        testResults.delete(m.id);
+        mount(result, T("测试中，首次加载模型可能较慢…", "Testing; loading the model the first time can be slow…"));
+        result.style.color = "";
+        try { testResults.set(m.id, await api("POST", "/api/settings/test-model", m)); }
+        catch (e) { testResults.set(m.id, { ok: false, message: e.message }); }
+        // The list may have been redrawn while waiting.
+        renderCustom();
+      }) }, T("测试", "Test"));
+      showResult();
+      return el("div", { style: "border:1px solid #e5e7eb;border-radius:8px;padding:12px;margin-bottom:10px" },
+        el("div", { class: "grid2" },
+          el("label", { class: "field" }, T("名称（选填，用于下拉菜单）", "Name (optional, shown in drop-downs)"), field("name", refreshCustomSelects)),
+          el("label", { class: "field" }, T("型号", "Model"), field("model", refreshCustomSelects)),
+          el("label", { class: "field" }, "Base URL", field("base_url")),
+          el("label", { class: "field" }, "API Key", field("api_key"))),
+        el("label", { style: "display:block;margin-top:8px" }, el("input", { type: "checkbox", checked: m.vision,
+          onchange: (e) => { m.vision = e.target.checked; changed(); } }), T(" 该模型支持图片（视觉模型）", " This model accepts images (vision model)")),
+        el("div", { style: "margin-top:8px" }, testBtn,
+          s.custom_models.length > 1 ? el("button", { type: "button", class: "link danger", style: "margin-left:10px", onclick: () => {
+            if (!confirm(pick(`删除模型“${customName(m)}”？使用它的模板需要重新选择模型。保存设置后生效。`,
+              `Remove the model “${customName(m)}”? Templates using it will need another model. Takes effect when you save.`))) return;
+            s.custom_models = s.custom_models.filter((x) => x !== m);
+            if (s.default_provider === m.id) s.default_provider = s.custom_models[0].id;
+            if (s.mapping_model === m.id) s.mapping_model = "default";
+            renderCustom();
+          } }, T("删除", "Remove")) : null,
+          result));
+    }), el("button", { type: "button", onclick: () => {
+      const last = s.custom_models[s.custom_models.length - 1];
+      s.custom_models.push({ id: `custom-${Math.random().toString(36).slice(2, 8)}`, name: "", base_url: last.base_url,
+        api_key: last.api_key, model: "", vision: true });
+      renderCustom();
+    } }, T("+ 添加模型", "+ Add model")));
+    refreshCustomSelects();
+  }
+  renderCustom();
 
   s.prices ||= {};
   const priceBox = el("div");
@@ -2006,13 +2083,9 @@ async function viewSettings() {
   $app.replaceChildren(el("div", { class: "panel", style: "max-width:1100px" },
     el("h2", {}, T("设置", "Settings")),
     el("label", { class: "field" }, T("默认抽取模型（模板里选“默认”时使用）", "Default extraction model (used when a template is set to “Default”)"),
-      el("select", { onchange: (e) => (s.default_provider = e.target.value) },
-        opt("claude", "Claude", s.default_provider), opt("deepseek", "DeepSeek", s.default_provider),
-        opt("custom", T("自定义 / Ollama", "Custom / Ollama"), s.default_provider))),
+      defaultSel),
     el("label", { class: "field" }, T("AI 字段对应使用的模型（输出格式页的“AI 自动对应”）", "Model for AI field mapping (“AI auto-map” on the Output format page)"),
-      el("select", { onchange: (e) => (s.mapping_model = e.target.value) },
-        opt("default", T("跟随默认抽取模型", "Follow the default extraction model"), s.mapping_model),
-        presets.map((p) => opt(p.key, L(() => loc(p.label)), s.mapping_model)))),
+      mappingSel),
     el("label", { class: "field", style: "margin-top:10px" }, T("我方公司名称（每行一个；批量建模板识别供应商和生成关键词时会排除它们）",
       "Our own company names (one per line; excluded when batch templating works out vendors and keywords)"),
       el("textarea", { rows: 3, value: s.own_companies || "", oninput: (e) => (s.own_companies = e.target.value),
@@ -2024,12 +2097,7 @@ async function viewSettings() {
     el("h3", {}, "DeepSeek ", ok(providers.deepseek), " ", providers.deepseek ? fetchModels("deepseek", "DeepSeek") : null),
     el("label", { class: "field" }, T("型号（只能处理有文字层的电子版 PDF）", "Model (digital PDFs with a text layer only)"), modelInput("deepseek_model", "deepseek")),
     el("h3", {}, T("自定义 OpenAI 兼容接口（如 Ollama）", "Custom OpenAI-compatible endpoint (e.g. Ollama)")),
-    el("div", { class: "grid3" },
-      el("label", { class: "field" }, "Base URL", inp("custom_base_url")),
-      el("label", { class: "field" }, "API Key", inp("custom_api_key")),
-      el("label", { class: "field" }, T("型号", "Model"), inp("custom_model"))),
-    el("label", { style: "display:block;margin-top:8px" }, el("input", { type: "checkbox", checked: s.custom_vision,
-      onchange: (e) => (s.custom_vision = e.target.checked) }), T(" 该模型支持图片（视觉模型）", " This model accepts images (vision model)")),
+    customBox,
     el("h3", {}, T("其他", "Other")),
     el("div", { class: "grid3" },
       el("label", { class: "field" }, T("页面渲染 DPI", "Page render DPI"), inp("render_dpi", "number")),
@@ -2052,7 +2120,7 @@ async function viewSettings() {
     el("div", { class: "small muted", style: "margin-top:10px" }, T(
       "API Key 保存在项目根目录的 .env 文件中（ANTHROPIC_API_KEY / DEEPSEEK_API_KEY），修改后需重启程序。",
       "API keys are stored in the .env file in the project root (ANTHROPIC_API_KEY / DEEPSEEK_API_KEY); restart the app after changing them.")),
-    el("div", { style: "margin-top:16px" }, saveBtn)));
+    el("div", { style: "margin-top:16px" }, saveBtn, saveErr)));
 }
 
 document.getElementById("lang-btn").addEventListener("click", () => setLang(LANG === "zh" ? "en" : "zh"));

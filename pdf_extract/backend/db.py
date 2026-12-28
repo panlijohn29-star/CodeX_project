@@ -343,6 +343,10 @@ def get_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
     for r in rows:
         s[r["key"]] = json.loads(r["value"])
+    if s["custom_models"] is None:
+        s["custom_models"] = [{"id": "custom", "name": "", "base_url": s["custom_base_url"],
+                               "api_key": s["custom_api_key"], "model": s["custom_model"],
+                               "vision": bool(s["custom_vision"])}]
     return s
 
 

@@ -34,6 +34,10 @@ DEFAULT_SETTINGS = {
     # Our own company names (one per line or comma-separated). They are payer / recipient, never the vendor, when
     # batch auto-templating works out who issued a document.
     "own_companies": "",
+    # OpenAI-compatible endpoints: [{"id", "name", "base_url", "api_key", "model", "vision"}]. The id is the provider
+    # value stored on templates ("custom" or "custom-xxxx"). None until saved: db.get_settings() then builds one
+    # entry from the single-endpoint custom_* settings below, which are only kept for that.
+    "custom_models": None,
     "custom_base_url": "http://localhost:11434/v1",
     "custom_api_key": "ollama",
     "custom_model": "qwen2.5vl",

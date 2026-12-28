@@ -35,7 +35,8 @@ USAGE_PURPOSES = {"classify": bi("识别模板", "Template detection"), "select_
                   "extract": bi("抽取字段", "Field extraction"), "suggest_template": bi("推荐字段", "Field suggestion"),
                   "suggest_mapping": bi("字段对应", "Field mapping"), "identify_vendor": bi("识别供应商", "Vendor identification"),
                   "group_vendors": bi("合并供应商", "Vendor grouping"), "normalize_fields": bi("整理字段", "Field preparation"),
-                  "suggest_keywords": bi("补充关键词", "Keyword suggestion"), "": bi("其他", "Other")}
+                  "suggest_keywords": bi("补充关键词", "Keyword suggestion"), "test_model": bi("测试模型", "Model test"),
+                  "": bi("其他", "Other")}
 
 DOC, TPL, BATCH, FMT = bi("文档", "Document"), bi("模板", "Template"), bi("批次", "Batch"), bi("输出格式", "Output format")
 
@@ -107,6 +108,26 @@ def _valid_catalog(value) -> bool:
         for k, v in value.items())
 
 
+def _valid_custom_model(m) -> bool:
+    return (isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("id", "name", "base_url", "api_key", "model"))
+            and re.fullmatch(r"custom(-[a-z0-9]+)?", m["id"]) is not None
+            and bool(m["base_url"].strip()) and bool(m["model"].strip()) and isinstance(m.get("vision"), bool))
+
+
+def _valid_custom_models(value) -> bool:
+    return (isinstance(value, list) and bool(value) and all(_valid_custom_model(m) for m in value)
+            and len({m["id"] for m in value}) == len(value))
+
+
+@app.post("/api/settings/test-model")
+def test_custom_model(body: dict, request: Request):
+    if not _is_admin(request):
+        raise HTTPException(403, bi("只有管理员可以测试模型", "Only administrators can test models"))
+    if not _valid_custom_model(body):
+        raise HTTPException(400, bi("请先填写 Base URL 和型号", "Enter the Base URL and model first"))
+    return llm.test_endpoint(body)
+
+
 @app.put("/api/settings")
 def put_settings(body: dict, request: Request):
     if not _is_admin(request):
@@ -115,6 +136,9 @@ def put_settings(body: dict, request: Request):
         raise HTTPException(400, bi("可用模型列表无效", "The list of enabled models is invalid"))
     if "model_catalog" in body and not _valid_catalog(body["model_catalog"]):
         raise HTTPException(400, bi("模型目录无效", "The model catalog is invalid"))
+    if "custom_models" in body and not _valid_custom_models(body["custom_models"]):
+        raise HTTPException(400, bi("自定义模型无效：至少保留一个，且每个都要填写 Base URL 和型号",
+                                    "Invalid custom models: keep at least one, each with a Base URL and model"))
     return {"settings": db.save_settings(body)}
 
 
@@ -346,9 +370,13 @@ def _run_quick(run_id: int, tpl: dict) -> None:
 
 
 @app.post("/api/quick-extract")
-def quick_extract(file: UploadFile = File(...), header_fields: str = Form("[]"), item_fields: str = Form("[]"),
-                  instructions: str = Form(""), provider: str = Form("default"), model: str = Form("")):
-    """Start an extraction without a template. It runs in the background and is kept under /api/quick-runs."""
+def quick_extract(file: UploadFile | None = File(None), header_fields: str = Form("[]"), item_fields: str = Form("[]"),
+                  instructions: str = Form(""), provider: str = Form("default"), model: str = Form(""),
+                  run_id: int | None = Form(None)):
+    """Start an extraction without a template. It runs in the background and is kept under /api/quick-runs.
+
+    Without a new file, the one stored with the earlier run `run_id` is extracted again.
+    """
     try:
         h, i = json.loads(header_fields), json.loads(item_fields)
     except ValueError:
@@ -356,22 +384,30 @@ def quick_extract(file: UploadFile = File(...), header_fields: str = Form("[]"),
     h, i = extractor.clean_fields(h), extractor.clean_fields(i)
     if not h and not i:
         raise HTTPException(400, bi("请至少添加一个字段", "Add at least one field"))
-    try:
-        converted = ingest.convert(file.filename or "", file.file.read())
-    except ingest.IngestError as e:
-        raise HTTPException(400, e.msg)
-    it = converted[0]
+    if file:
+        try:
+            it = ingest.convert(file.filename or "", file.file.read())[0]
+        except ingest.IngestError as e:
+            raise HTTPException(400, e.msg)
+        filename, content = it.filename, it.pdf
+    else:
+        prev = _404(db.get("quick_runs", run_id) if run_id else None, bi("快速抽取记录", "Quick extraction"))
+        stored = Path(prev["stored_path"])
+        if not stored.is_file():
+            raise HTTPException(400, bi("原文件已不存在，请重新选择文件", "The original file is gone; choose it again"))
+        filename, content = prev["filename"], stored.read_bytes()
+    # Every run owns its own copy, so deleting one record does not affect another.
     path = config.UPLOAD_DIR / f"quick_{datetime.now().strftime('%Y%m%d%H%M%S%f')}.pdf"
-    path.write_bytes(it.pdf)
+    path.write_bytes(content)
     try:
         pages = pdf_utils.inspect(str(path))["page_count"]
     except Exception:
         path.unlink(missing_ok=True)
-        raise HTTPException(400, bi(f"无法打开 PDF：{it.filename}", f"Cannot open PDF: {it.filename}"))
-    run_id = db.insert("quick_runs", {"filename": it.filename, "stored_path": str(path), "page_count": pages,
+        raise HTTPException(400, bi(f"无法打开 PDF：{filename}", f"Cannot open PDF: {filename}"))
+    run_id = db.insert("quick_runs", {"filename": filename, "stored_path": str(path), "page_count": pages,
                                       "header_fields": h, "item_fields": i, "instructions": instructions.strip(),
                                       "provider": provider or "default", "model": model})
-    tpl = {"id": -1, "name": it.filename, "keywords": [], "page_rule": "", "provider": provider or "default",
+    tpl = {"id": -1, "name": filename, "keywords": [], "page_rule": "", "provider": provider or "default",
            "model": model, "instructions": instructions.strip(), "send_images": False, "header_fields": h,
            "item_fields": i, "items_label": "", "unique_field": "", "checks": []}
     threading.Thread(target=_run_quick, args=(run_id, tpl), daemon=True).start()

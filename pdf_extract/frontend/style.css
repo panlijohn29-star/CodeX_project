@@ -107,6 +107,18 @@ input.tag-input { flex: 1; }
 #toast { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
 #toast div { background: #111827; color: #fff; padding: 10px 16px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.2); max-width: 420px; }
 #toast div.err { background: #b42318; }
+.toast-center {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 110;
+  background: rgba(29, 35, 43, .94); color: #fff; padding: 16px 28px; border-radius: 10px; font-size: 16px; font-weight: 600;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .25); pointer-events: none; animation: toast-center 1.8s ease forwards;
+}
+.toast-center::before { content: "✓"; color: #4fd18a; margin-right: 10px; font-size: 20px; }
+@keyframes toast-center {
+  0% { opacity: 0; transform: translate(-50%, -46%); }
+  12% { opacity: 1; transform: translate(-50%, -50%); }
+  75% { opacity: 1; }
+  100% { opacity: 0; }
+}
 .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #93c5fd; border-top-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -1px; margin-right: 4px; }
 .busy-overlay { position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, .55); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: #fff; font-size: 15px; }
 .busy-overlay .big-spin { width: 56px; height: 56px; border: 5px solid rgba(255, 255, 255, .3); border-top-color: #fff; border-radius: 50%; animation: spin 1s linear infinite; }

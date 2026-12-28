@@ -390,8 +390,9 @@ def model_presets() -> list[dict]:
          "short": "DeepSeek", "provider": "deepseek", "model": s["deepseek_model"]},
         {"key": "sonnet", "label": bi("Claude Sonnet 5.5（更准、更贵）", "Claude Sonnet 5.5 (more accurate, pricier)"),
          "short": "Sonnet", "provider": "claude", "model": "claude-sonnet-5-5"},
-        {"key": "custom", "label": bi("自定义 / Ollama", "Custom / Ollama"), "short": bi("自定义", "Custom"),
-         "provider": "custom", "model": s["custom_model"]},
+        *[{"key": ep["id"], "label": bi(f"自定义：{ep['name'] or ep['model']}", f"Custom: {ep['name'] or ep['model']}"),
+           "short": ep["name"] or bi("自定义", "Custom"), "provider": ep["id"], "model": ep["model"]}
+          for ep in s["custom_models"]],
     ]
 
 
