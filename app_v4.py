@@ -31,6 +31,7 @@ import features.ord_ae_closing as ord_ae_closing
 import features.ord_do_allocation as ord_do_allocation
 import features.invoice_lookup as invoice_lookup
 import features.hts_code_update as hts_code_update
+import features.update_password as update_password
 from features import get_feature, list_features
 import maintenance_notice
 from platform_config import env_value
@@ -840,6 +841,8 @@ FEATURE_ENDPOINTS = {
     "hts_code_update_publish_execute": "hts_code_update",
     "hts_code_update_batches": "hts_code_update",
     "hts_code_update_activate": "hts_code_update",
+    "update_password_preview": "update_password",
+    "update_password_execute": "update_password",
     "sql_query_start": "sql_query",
     "sql_query_status": "sql_query",
     "sql_query_cancel": "sql_query",
@@ -1118,6 +1121,7 @@ def feature_page(feature_id):
                 "title": feature["title"],
                 "category": feature["category"],
                 "description": feature["description"],
+                "table": update_password.TABLE_LABEL if feature["id"] == "update_password" else "",
             },
             db_profiles=feature.get("db_profiles", related_office_modification.ALLOWED_DB_PROFILES),
             sql_profiles=sql_query.discover_db_profiles() if feature["id"] == "sql_query" else [],
@@ -2045,6 +2049,22 @@ def hts_code_update_batches():
 def hts_code_update_activate():
     payload = request.get_json(silent=True) or {}
     return _interactive_tool_response(lambda: hts_code_update.activate_batch_payload(payload.get("remark")))
+
+
+@app.post("/api/update-password/preview")
+@require_login
+@require_feature_access("update_password")
+def update_password_preview():
+    payload = request.get_json(silent=True) or {}
+    return _interactive_tool_response(lambda: update_password.preview_payload(payload.get("account")))
+
+
+@app.post("/api/update-password/execute")
+@require_login
+@require_feature_access("update_password")
+def update_password_execute():
+    payload = request.get_json(silent=True) or {}
+    return _interactive_tool_response(lambda: update_password.execute_payload(payload.get("account")))
 
 
 @app.get("/download/invoice-lookup/<filename>")
